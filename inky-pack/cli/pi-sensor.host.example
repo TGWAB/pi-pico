@@ -1,0 +1,11 @@
+# Copy to pi-sensor.host in this folder (gitignored). The pi-sensor command
+# reads it when you don't pass a host and PI_SENSOR_HOST is unset.
+#
+# Line 1: hostname or IP of the sensor Pico.
+# Line 2 (optional): IP to suggest if that name does not resolve.
+#
+# The built-in default hostname, used when this file is absent, is
+# pi-sensor.mykk.foo. 192.168.1.51 is an EXAMPLE address, not a real sensor.
+
+pi-sensor.mykk.foo
+192.168.1.51

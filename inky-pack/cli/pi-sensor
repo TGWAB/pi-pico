@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""pi-sensor: read the latest DHT22 temperature/humidity from the sensor Pico.
+
+The sensor Pico 2 W (sensor.py, Pimoroni MicroPython v1.29.0-2) runs a tiny
+HTTP server on port 80 that serves its latest averaged reading.
+
+Usage:
+  pi-sensor [host] [--json] [--watch N] [--timeout S] [--port P]
+
+The host, when you omit it, is chosen in this order:
+  1. the PI_SENSOR_HOST environment variable
+  2. the first non-comment line of cli/pi-sensor.host (gitignored;
+     copy cli/pi-sensor.host.example)
+  3. pi-sensor.mykk.foo
+
+An optional fallback IP (the PI_SENSOR_IP environment variable, or the
+second line of pi-sensor.host) is mentioned if the name does not resolve.
+192.168.1.51 in the example file is an example address, not a real sensor.
+
+Examples:
+  pi-sensor                         # default host: pi-sensor.mykk.foo
+  pi-sensor 192.168.1.51 --json     # example IP; raw JSON from the Pico
+  pi-sensor --watch 10              # refresh every 10 s (Ctrl+C to stop)
+  PI_SENSOR_HOST=sensor.local pi-sensor
+
+Python 3 standard library only. Works on macOS and Linux.
+"""
+
+import argparse
+import json
+import os
+import socket
+import sys
+import time
+import urllib.error
+import urllib.request
+
+DEFAULT_HOST = "pi-sensor.mykk.foo"
+HOST_FILE_NAME = "pi-sensor.host"
+STALE_S = 300                   # warn if the last good reading is older
+
+
+def host_file_path():
+    override = os.environ.get("PI_SENSOR_HOST_FILE", "").strip()
+    if override:
+        return override
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), HOST_FILE_NAME)
+
+
+def _host_file_lines():
+    """Non-comment lines from the local host file, or an empty list."""
+    try:
+        f = open(host_file_path(), "r")
+    except OSError:
+        return []
+    try:
+        lines = []
+        for line in f:
+            s = line.strip()
+            if s and not s.startswith("#"):
+                lines.append(s)
+        return lines
+    finally:
+        f.close()
+
+
+def configured_host():
+    """Hostname or IP used when the command line omits one."""
+    env = os.environ.get("PI_SENSOR_HOST", "").strip()
+    if env:
+        return env
+    lines = _host_file_lines()
+    if lines:
+        return lines[0]
+    return DEFAULT_HOST
+
+
+def configured_fallback_ip():
+    """Optional IP to suggest when a hostname does not resolve."""
+    env = os.environ.get("PI_SENSOR_IP", "").strip()
+    if env:
+        return env
+    lines = _host_file_lines()
+    if len(lines) >= 2:
+        return lines[1]
+    return ""
+
+
+def fetch(host, port=80, path="/sensor", timeout=5.0):
+    url = "http://{}:{}{}".format(host, port, path) if port != 80 \
+        else "http://{}{}".format(host, path)
+    req = urllib.request.Request(url, headers={"User-Agent": "pi-sensor"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read().decode("utf-8", "replace")
+
+
+def format_line(data):
+    """Friendly one-line summary from the Pico's JSON dict."""
+    t_f = data.get("t_f")
+    h = data.get("h")
+    age = data.get("age_s")
+    sid = data.get("id", "?")
+    if t_f is None or h is None:
+        return "[{}] no reading yet (uptime {}s)".format(sid, data.get("uptime_s", "?"))
+    parts = ["{:.1f}°F".format(float(t_f)), "{:.0f}%".format(float(h))]
+    line = "[{}] {}  {}".format(sid, parts[0], parts[1])
+    if data.get("t_c") is not None:
+        line += "  ({:.1f}°C)".format(float(data["t_c"]))
+    if age is not None:
+        line += "  ({}s ago)".format(age)
+        if age >= STALE_S:
+            line += "  STALE: sensor hasn't read the DHT22 for {} min".format(age // 60)
+    return line
+
+
+def _is_ip(host):
+    for family in (socket.AF_INET, socket.AF_INET6):
+        try:
+            socket.inet_pton(family, host)
+            return True
+        except (OSError, ValueError):
+            pass
+    return False
+
+
+def _ip_hint(fallback):
+    if fallback:
+        return " Try the IP instead: pi-sensor {}".format(fallback)
+    return " Try the sensor's IP address instead."
+
+
+def read_once(args, out=sys.stdout, err=sys.stderr):
+    """Fetch and print once. Returns exit code."""
+    try:
+        if args.text:
+            body = fetch(args.host, args.port, "/text", args.timeout)
+            out.write(body if body.endswith("\n") else body + "\n")
+            return 0
+        body = fetch(args.host, args.port, "/sensor", args.timeout)
+    except urllib.error.HTTPError as e:
+        print("pi-sensor: HTTP {} from {}:{}".format(e.code, args.host, args.port), file=err)
+        return 1
+    except (urllib.error.URLError, OSError) as e:
+        reason = getattr(e, "reason", e)
+        fallback = configured_fallback_ip()
+        if isinstance(reason, socket.gaierror) or isinstance(e, socket.gaierror):
+            print("pi-sensor: can't look up the name '{}' ({}). LAN DNS may be "
+                  "down or this computer may not use it.{}".format(
+                      args.host, reason, _ip_hint(fallback)), file=err)
+            return 1
+        hint = "Is the sensor Pico powered and on Wi-Fi?"
+        if not _is_ip(args.host):
+            if fallback:
+                hint += " If the name doesn't resolve, try the IP: pi-sensor {}".format(fallback)
+            else:
+                hint += " If the name doesn't resolve, pass the sensor's IP address."
+        print("pi-sensor: cannot reach {}:{} ({}). {}".format(
+            args.host, args.port, reason, hint), file=err)
+        return 1
+    try:
+        data = json.loads(body)
+    except ValueError:
+        print("pi-sensor: unexpected reply: {!r}".format(body[:200]), file=err)
+        return 1
+    if args.json:
+        out.write(json.dumps(data) + "\n")
+    else:
+        out.write(format_line(data) + "\n")
+    out.flush()
+    return 0
+
+
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(
+        prog="pi-sensor",
+        description="Read the latest temperature/humidity from the sensor Pico over HTTP.")
+    p.add_argument("host", nargs="?", default=None,
+                   help="sensor Pico hostname or IP "
+                        "(default: $PI_SENSOR_HOST, cli/pi-sensor.host, or "
+                        + DEFAULT_HOST + ")")
+    p.add_argument("--port", type=int, default=80, help="HTTP port (default: 80)")
+    p.add_argument("--json", action="store_true", help="print the raw JSON")
+    p.add_argument("--text", action="store_true",
+                   help="print the Pico's plain-text line (/text) as-is")
+    p.add_argument("--watch", type=float, metavar="N",
+                   help="repeat every N seconds until Ctrl+C")
+    p.add_argument("--timeout", type=float, default=5.0, metavar="S",
+                   help="HTTP timeout in seconds (default: 5)")
+    args = p.parse_args(argv)
+    if not args.host:
+        args.host = configured_host()
+    return args
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    if not args.watch:
+        return read_once(args)
+    if args.watch <= 0:
+        print("pi-sensor: --watch must be > 0", file=sys.stderr)
+        return 2
+    try:
+        while True:
+            stamp = time.strftime("%H:%M:%S")
+            sys.stdout.write(stamp + "  ")
+            read_once(args)
+            time.sleep(args.watch)
+    except KeyboardInterrupt:
+        print()
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

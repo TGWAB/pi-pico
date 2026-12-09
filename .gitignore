@@ -1,0 +1,25 @@
+# Wi-Fi credentials, passwords, and per-network settings.
+# Copy secrets_example.py or secrets_template.py to secrets.py instead.
+secrets.py
+
+# pi-sensor default host (copy inky-pack/cli/pi-sensor.host.example).
+inky-pack/cli/pi-sensor.host
+
+# Directories the blog tests create when run on the MicroPython Unix port.
+kidsblog-secrets/
+kidsblog-test/
+
+# Dated post backups from the kids-blog README. They can contain private posts.
+backup-*/
+
+# Firmware: download it from Pimoroni (the READMEs link the exact release).
+*.uf2
+
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+Thumbs.db
+*~
+*.swp
+*.orig
